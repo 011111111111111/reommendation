@@ -5,6 +5,8 @@ import pandas as pd
 import numpy as np
 from flask_cors import CORS
 import os
+import random
+from sklearn.metrics.pairwise import cosine_similarity
 
 app = Flask(__name__)
 CORS(app)
@@ -25,6 +27,7 @@ with open(os.path.join(MODEL_DIR, "als_model.pkl"), "rb") as f:
 
 
 class NeuralRecommender(torch.nn.Module):
+
     def __init__(self, num_users, num_songs, embedding_dim=64):
         super().__init__()
 
@@ -40,9 +43,12 @@ class NeuralRecommender(torch.nn.Module):
         )
 
     def forward(self, user, song):
+
         user_emb = self.user_embedding(user)
         song_emb = self.song_embedding(song)
+
         x = torch.cat([user_emb, song_emb], dim=1)
+
         return self.fc(x)
 
 
@@ -64,62 +70,94 @@ model.eval()
 @app.route("/recommend", methods=["GET"])
 def recommend():
 
-    song_name = request.args.get("song", "").lower()
+    query = request.args.get("song", "").lower().strip()
 
+    # ---------- SONG SEARCH ----------
     matches = [
         song for song in song_to_index.keys()
-        if isinstance(song, str) and song_name in song.lower()
+        if isinstance(song, str) and query in song.lower()
     ]
 
-    if len(matches) == 0:
-        return jsonify({"error": "Song not found"})
+    if len(matches) > 0:
 
-    selected_song = matches[0]
-    song_index = song_to_index[selected_song]
+        selected_song = matches[0]
+        song_index = song_to_index[selected_song]
 
-    similar_items = als_model.similar_items(song_index, N=50)
+        similar_items = als_model.similar_items(song_index, N=100)
 
-    candidate_indices = [
-        int(item[0]) for item in similar_items if int(item[0]) != song_index
-    ]
+        candidate_indices = []
 
-    with torch.no_grad():
+        for item in similar_items:
 
-        user = torch.zeros(len(candidate_indices), dtype=torch.long)
-        songs = torch.tensor(candidate_indices, dtype=torch.long)
+            idx = int(item[0])
 
-        scores = model(user, songs).squeeze().numpy()
+            if idx != song_index and idx not in candidate_indices:
+                candidate_indices.append(idx)
 
-    ranked_indices = np.argsort(scores)[::-1]
+        if len(candidate_indices) < 20:
 
-    recommendations = []
+            all_indices = list(index_to_song.keys())
 
-    for i in ranked_indices:
-        idx = candidate_indices[i]
-        if idx in index_to_song:
-            recommendations.append(index_to_song[idx])
-        if len(recommendations) == 5:
-            break
+            random.shuffle(all_indices)
 
-    if len(recommendations) < 5:
+            for idx in all_indices:
 
-        all_indices = list(index_to_song.keys())
+                if idx != song_index and idx not in candidate_indices:
+                    candidate_indices.append(idx)
 
-        np.random.shuffle(all_indices)
+                if len(candidate_indices) >= 100:
+                    break
 
-        for idx in all_indices:
-            song = index_to_song[idx]
-            if song not in recommendations and song != selected_song:
-                recommendations.append(song)
+        with torch.no_grad():
+
+            song_embeddings = model.song_embedding.weight.detach().numpy()
+
+        input_embedding = song_embeddings[song_index].reshape(1, -1)
+
+        candidate_embeddings = song_embeddings[candidate_indices]
+
+        similarities = cosine_similarity(input_embedding, candidate_embeddings)[0]
+
+        ranked = np.argsort(similarities)[::-1]
+
+        recommendations = []
+
+        for i in ranked:
+
+            idx = candidate_indices[i]
+
+            if idx in index_to_song:
+                recommendations.append(index_to_song[idx])
+
             if len(recommendations) == 5:
                 break
 
-    return jsonify({
-        "input_song": selected_song,
-        "recommendations": recommendations
-    })
+        return jsonify({
+            "type": "song",
+            "input_song": selected_song,
+            "recommendations": recommendations
+        })
+
+    # ---------- GENRE SEARCH ----------
+    genre_matches = df[df["track_genre"].str.lower() == query]
+
+    if len(genre_matches) > 0:
+
+        genre_matches = genre_matches.sort_values("popularity", ascending=False)
+
+        recommendations = genre_matches["track_name"].drop_duplicates().head(5).tolist()
+
+        return jsonify({
+            "type": "genre",
+            "input_genre": query,
+            "recommendations": recommendations
+        })
+
+    return jsonify({"error": "Song or genre not found"})
 
 
 if __name__ == "__main__":
+
     print("Starting Flask server...")
+
     app.run(debug=True, port=5000)
